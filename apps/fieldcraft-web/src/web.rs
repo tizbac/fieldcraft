@@ -12,7 +12,10 @@ use fieldcraft_engine::Session;
 use fieldcraft_engine::autosave::Autosaver;
 use fieldcraft_ui_egui::files::Kind;
 use fieldcraft_ui_egui::{Filter, ModelApp, Services};
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast as _;
+use web_sys::{Headers, MessageEvent, RequestInit, RequestMode, Response};
+use wasm_bindgen::JsValue;
 
 use crate::storage::{self, Store};
 
@@ -33,6 +36,141 @@ const AUTOSAVE_SECONDS: f64 = 30.0;
 /// frame: (name, bytes or why they could not be read) each.
 type Batch = Vec<(String, Result<Vec<u8>, String>)>;
 type Inbox = Rc<RefCell<Vec<Batch>>>;
+
+#[derive(Clone)]
+struct WebDavAccess {
+    url: String,
+    token: String,
+}
+
+/// A document the host sent over the Craft bridge, waiting for its referenced files
+/// (design and imported meshes) to arrive from WebDAV before the model opens.
+struct PendingOpen {
+    name: String,
+    bytes: Vec<u8>,
+    references: Vec<String>,
+}
+
+/// The same-origin parent window that hosts FieldCraft (`?host=parent`), following the
+/// Craft web host contract: `fieldcraft:ready/open/save/dirty/failed` messages.
+#[derive(Clone)]
+struct Host {
+    parent: web_sys::Window,
+    origin: String,
+}
+
+enum Message {
+    Open { name: Option<String>, bytes: Vec<u8> },
+    WebDav { url: String, token: String },
+}
+
+impl Host {
+    fn connect() -> Option<Self> {
+        let window = web_sys::window()?;
+        let search = window.location().search().ok()?;
+        if !search.trim_start_matches('?').split('&').any(|pair| pair == "host=parent") {
+            return None;
+        }
+        let parent = window.parent().ok().flatten()?;
+        if js_sys::Object::is(&parent, &window) {
+            return None;
+        }
+        let origin = window.location().origin().ok()?;
+        if origin == "null" || parent.location().origin().ok()? != origin {
+            return None;
+        }
+        Some(Self { parent, origin })
+    }
+
+    fn post(&self, message: &JsValue, transfer: Option<&js_sys::ArrayBuffer>) -> Result<(), String> {
+        let result = match transfer {
+            Some(buffer) => self.parent.post_message_with_transfer(
+                message,
+                &self.origin,
+                &js_sys::Array::of1(buffer).into(),
+            ),
+            None => self.parent.post_message(message, &self.origin),
+        };
+        result.map_err(js_err)
+    }
+
+    fn listen(&self, handler: impl Fn(Message) + 'static) {
+        let Some(window) = web_sys::window() else { return };
+        let parent = self.parent.clone();
+        let origin = self.origin.clone();
+        let on_message = Closure::<dyn Fn(MessageEvent)>::new(move |event: MessageEvent| {
+            if event.origin() != origin || !event.source().is_some_and(|s| js_sys::Object::is(&s, &parent)) {
+                return;
+            }
+            let data = event.data();
+            let kind = js_sys::Reflect::get(&data, &JsValue::from_str("type"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default();
+            match kind.as_str() {
+                "fieldcraft:open" => {
+                    let name = js_sys::Reflect::get(&data, &JsValue::from_str("name"))
+                        .ok()
+                        .and_then(|v| v.as_string());
+                    let bytes = js_sys::Reflect::get(&data, &JsValue::from_str("bytes"))
+                        .ok()
+                        .map(|v| js_sys::Uint8Array::new(&v).to_vec());
+                    if let Some(bytes) = bytes {
+                        handler(Message::Open { name, bytes });
+                    }
+                }
+                "fieldcraft:webdav" => {
+                    let url = js_sys::Reflect::get(&data, &JsValue::from_str("url"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default();
+                    let token = js_sys::Reflect::get(&data, &JsValue::from_str("token"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default();
+                    handler(Message::WebDav { url, token });
+                }
+                _ => {}
+            }
+        });
+        let _ = window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref());
+        on_message.forget();
+    }
+
+    fn post_ready(&self, version: &str) -> Result<(), String> {
+        let message = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("type"), &JsValue::from_str("fieldcraft:ready"));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("version"), &JsValue::from_str("1"));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("appVersion"), &JsValue::from_str(version));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("file"), &JsValue::from_bool(false));
+        self.post(&message.into(), None)
+    }
+
+    fn post_dirty(&self, dirty: bool) {
+        let message = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("type"), &JsValue::from_str("fieldcraft:dirty"));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("dirty"), &JsValue::from_bool(dirty));
+        let _ = self.post(&message.into(), None);
+    }
+
+    fn post_save(&self, name: &str, bytes: &[u8], save_as: bool) -> Result<(), String> {
+        let buffer = js_sys::Uint8Array::from(bytes).buffer();
+        let message = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("type"), &JsValue::from_str("fieldcraft:save"));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("name"), &JsValue::from_str(name));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("bytes"), &buffer.clone());
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("saveAs"), &JsValue::from_bool(save_as));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("export"), &JsValue::from_bool(false));
+        self.post(&message.into(), Some(&buffer))
+    }
+
+    fn post_failed(&self, error: &str) -> Result<(), String> {
+        let message = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("type"), &JsValue::from_str("fieldcraft:failed"));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("error"), &JsValue::from_str(error));
+        self.post(&message.into(), None)
+    }
+}
 
 /// Largest file read from the computer: what the page can hold.
 const MAX_READ_BYTES: f64 = fieldcraft_io::memory::MAX_TOTAL_BYTES as f64;
@@ -83,14 +221,32 @@ pub fn start() {
         log::error!("missing <canvas id=\"{CANVAS_ID}\">");
         return;
     };
+    let host = Host::connect();
+    let save_requested = Rc::new(Cell::new(false));
+    let webdav: Rc<RefCell<Option<WebDavAccess>>> = Rc::new(RefCell::new(None));
+    let pending_open: Rc<RefCell<Option<PendingOpen>>> = Rc::new(RefCell::new(None));
+    let ready_path: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let save_as_next = Rc::new(Cell::new(false));
     wasm_bindgen_futures::spawn_local(async move {
         let result = eframe::WebRunner::new()
             .start(
                 canvas,
                 web_options(),
                 Box::new(move |cc| {
+                    install_host_bridge(
+                        host.as_ref(),
+                        &save_requested,
+                        &webdav,
+                        &pending_open,
+                        &cc.egui_ctx,
+                    );
                     let inbox = Inbox::default();
-                    let mut app = ModelApp::new(Session::default()).with_services(services(inbox.clone(), cc.egui_ctx.clone()));
+                    let mut app = ModelApp::new(Session::default()).with_services(services(
+                        inbox.clone(),
+                        cc.egui_ctx.clone(),
+                        save_as_next.clone(),
+                        host.is_some(),
+                    ));
                     // Anonymous usage: asked once, recorded only when the user agreed (docs/privacy.md).
                     // `with_usage` takes the app by value, so it is called here, not in a closure.
                     let usage = match crate::usage::host(std::sync::Arc::clone(&usage_recorder)) {
@@ -118,7 +274,24 @@ pub fn start() {
                         app.set_status(format!("{recoverable} autosaved model(s) can be recovered: File › Recover…"), false);
                     }
                     let deploy = crate::deploy::Watch::start();
-                    Ok(Box::new(Shell { app, inbox, store, autosaver, autosaved_at: 0.0, storage_error: false, sent_at: 0.0, usage, deploy }))
+                    Ok(Box::new(Shell {
+                        app,
+                        inbox,
+                        store,
+                        autosaver,
+                        autosaved_at: 0.0,
+                        storage_error: false,
+                        sent_at: 0.0,
+                        usage,
+                        deploy,
+                        host,
+                        save_requested,
+                        webdav,
+                        pending_open,
+                        ready_path,
+                        save_as_next,
+                        unsaved_sent: false,
+                    }))
                 }),
             )
             .await;
@@ -178,8 +351,126 @@ fn ask_before_unload(window: &web_sys::Window) {
     on_unload.forget();
 }
 
+/// Install the Craft host bridge: listen for documents and WebDAV capabilities from
+/// linchange, publish `window.fieldcraft.execute` for the host's save requests, and
+/// announce readiness.
+fn install_host_bridge(
+    host: Option<&Host>,
+    save_requested: &Rc<Cell<bool>>,
+    webdav: &Rc<RefCell<Option<WebDavAccess>>>,
+    pending_open: &Rc<RefCell<Option<PendingOpen>>>,
+    ctx: &egui::Context,
+) {
+    let Some(host) = host else { return };
+    let slot = webdav.clone();
+    let queue = pending_open.clone();
+    let ctx_in = ctx.clone();
+    let host_listener = host.clone();
+    let host_in = host.clone();
+    host.listen(move |message| match message {
+        Message::WebDav { url, token } => {
+            *slot.borrow_mut() = Some(WebDavAccess { url, token });
+            ctx_in.request_repaint();
+        }
+        Message::Open { name, bytes } => {
+            let mut name = name.map(|n| crate::safe_name(&n)).unwrap_or_else(|| "model.fc".to_string());
+            if !fieldcraft_io::is_model_path(Path::new(&name)) {
+                name.push_str(".fc");
+            }
+            // The model package names its design and imported meshes relative to the
+            // model's folder; fetch those through WebDAV before opening the model.
+            let references = match fieldcraft_io::read_versioned(&bytes) {
+                Ok((file, _)) => file
+                    .geometry
+                    .design
+                    .into_iter()
+                    .chain(file.geometry.meshes)
+                    .map(|source| source.path().to_string())
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            *queue.borrow_mut() = Some(PendingOpen { name, bytes, references });
+            ctx_in.request_repaint();
+        }
+    });
+
+    // `window.fieldcraft.execute('file.save')`: the host asks the app to save its document.
+    let flag = save_requested.clone();
+    let ctx_ctl = ctx.clone();
+    let api = js_sys::Object::new();
+    let execute = Closure::<dyn FnMut(String, JsValue) -> js_sys::Promise>::new(
+        move |command: String, _params: JsValue| match command.as_str() {
+            "file.save" | "file.save_as" => {
+                flag.set(true);
+                ctx_ctl.request_repaint();
+                js_sys::Promise::resolve(&JsValue::UNDEFINED)
+            }
+            other => js_sys::Promise::reject(&JsValue::from_str(&format!(
+                "unsupported command: {other}"
+            ))),
+        },
+    );
+    let _ = js_sys::Reflect::set(&api, &JsValue::from_str("execute"), execute.as_ref());
+    execute.forget();
+    if let Some(window) = web_sys::window() {
+        let _ = js_sys::Reflect::set(&window, &JsValue::from_str("fieldcraft"), &api);
+    }
+    let _ = host_listener.post_ready(env!("CARGO_PKG_VERSION"));
+    let _ = host_in;
+}
+
+/// A relative file path inside the document's folder, rejecting absolute paths and `..`.
+fn safe_relative_asset(path: &str) -> Option<String> {
+    let normalized = path.trim().replace('\\', "/");
+    if normalized.is_empty() || normalized.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        parts.push(segment);
+    }
+    if parts.is_empty() { None } else { Some(parts.join("/")) }
+}
+
+fn encoded_path(path: &str) -> String {
+    path.split('/')
+        .map(|segment| String::from(js_sys::encode_uri_component(segment)))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Fetch one referenced file from the read-only WebDAV capability.
+async fn fetch_webdav(access: &WebDavAccess, relative: &str) -> Option<Vec<u8>> {
+    let window = web_sys::window()?;
+    let base = if access.url.ends_with('/') { access.url.clone() } else { format!("{}/", access.url) };
+    let url = format!("{}{}", base, encoded_path(relative));
+    let init = RequestInit::new();
+    init.set_method("GET");
+    init.set_mode(RequestMode::SameOrigin);
+    if let Ok(headers) = Headers::new() {
+        let _ = headers.set("X-Linchange-WebDAV-Token", &access.token);
+        init.set_headers(&headers);
+    }
+    let response: Response = wasm_bindgen_futures::JsFuture::from(window.fetch_with_str_and_init(&url, &init))
+        .await
+        .ok()?
+        .dyn_into()
+        .ok()?;
+    if !response.ok() {
+        return None;
+    }
+    let buffer = wasm_bindgen_futures::JsFuture::from(response.array_buffer().ok()?).await.ok()?;
+    Some(js_sys::Uint8Array::new(&buffer).to_vec())
+}
+
 /// The UI's host services in the browser.
-fn services(inbox: Inbox, ctx: egui::Context) -> Services {
+fn services(inbox: Inbox, ctx: egui::Context, save_as_next: Rc<Cell<bool>>, hosted: bool) -> Services {
     Services {
         // The browser's file picker: the files arrive in a later frame (the picker and the reads
         // are asynchronous), so the call itself picks nothing.
@@ -200,8 +491,14 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
             });
             None
         })),
-        // Saving writes into the page; the shell hands each written file out as a download.
-        pick_save: Some(Box::new(|name: &str, _: &[Filter]| Some(page_path(name)))),
+        // Saving writes into the page; the shell hands each model write to the host bridge
+        // (when hosted) or out as a download.
+        pick_save: Some(Box::new(move |name: &str, _: &[Filter]| {
+            if hosted && fieldcraft_io::is_model_path(Path::new(name)) {
+                save_as_next.set(true);
+            }
+            Some(page_path(name))
+        })),
         // The recent list holds the page's files, which go with the page.
         recent_path: None,
         // Preferences are kept in the browser's local storage.
@@ -229,6 +526,20 @@ struct Shell {
     usage: Option<std::sync::Arc<fieldcraft_engine::usage::Recorder>>,
     /// Looks for a new deployment of the app.
     deploy: crate::deploy::Watch,
+    /// linchange's Craft host bridge, when framed by it.
+    host: Option<Host>,
+    /// Set when the host asks for a save.
+    save_requested: Rc<Cell<bool>>,
+    /// Read-only WebDAV capability for the document's folder.
+    webdav: Rc<RefCell<Option<WebDavAccess>>>,
+    /// Document waiting for its referenced files.
+    pending_open: Rc<RefCell<Option<PendingOpen>>>,
+    /// Path inserted by the companion fetch, to open in the next frame.
+    ready_path: Rc<RefCell<Option<String>>>,
+    /// Whether the next model write came from Save As.
+    save_as_next: Rc<Cell<bool>>,
+    /// Last dirty state reported to the host.
+    unsaved_sent: bool,
 }
 
 impl Shell {
@@ -258,7 +569,46 @@ impl Shell {
         }
     }
 
-    /// What commands wrote: autosaves to the browser's storage, everything else downloaded.
+    /// Open the host's pending document once its referenced files have been fetched from
+    /// WebDAV into the page's file system, before the model is opened.
+    fn process_pending_open(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.ready_path.borrow_mut().take() {
+            self.app.open_path(&path);
+            return;
+        }
+        let Some(pending) = self.pending_open.borrow_mut().take() else { return };
+        let access = self.webdav.borrow().clone();
+        let Some(access) = access else {
+            // Wait for linchange's capability message; it is posted right after ready.
+            *self.pending_open.borrow_mut() = Some(pending);
+            return;
+        };
+        let ready = self.ready_path.clone();
+        let ctx = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            if !access.token.is_empty() && !access.url.is_empty() {
+                for reference in &pending.references {
+                    let Some(relative) = safe_relative_asset(reference) else { continue };
+                    if let Some(bytes) = fetch_webdav(&access, &relative).await {
+                        let path = format!("{FILES_DIR}/{relative}");
+                        if let Err(e) = fieldcraft_io::fs::insert(Path::new(&path), bytes) {
+                            log::warn!("{reference}: {e}");
+                        }
+                    }
+                }
+            }
+            let model_path = page_path(&pending.name);
+            if let Err(e) = fieldcraft_io::fs::insert(Path::new(&model_path), pending.bytes) {
+                log::warn!("{}: {e}", pending.name);
+            } else {
+                *ready.borrow_mut() = Some(model_path);
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// What commands wrote: autosaves to the browser's storage, model saves to the host
+    /// bridge when framed by linchange, everything else downloaded.
     fn hand_out_writes(&mut self) {
         for (path, bytes) in fieldcraft_io::fs::take_writes() {
             if path.parent() == Some(storage::dir()) {
@@ -269,6 +619,17 @@ impl Shell {
                         self.app.set_status(format!("Autosave: {e}. Save the model to keep it (File › Save downloads it)"), true);
                     }
                     Err(e) => log::warn!("autosave: {e}"),
+                }
+            } else if fieldcraft_io::is_model_path(&path)
+                && self.host.is_some()
+                && path.starts_with(FILES_DIR)
+            {
+                let save_as = self.save_as_next.replace(false);
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("model.fc");
+                if let Some(host) = &self.host {
+                    if let Err(e) = host.post_save(name, &bytes, save_as) {
+                        self.app.set_status(format!("{name}: save did not reach the host ({e})"), true);
+                    }
                 }
             } else if let Err(e) = download(&path, &bytes) {
                 self.app.set_status(format!("{}: the download did not start ({e})", path.display()), true);
@@ -292,7 +653,11 @@ impl Shell {
 impl eframe::App for Shell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.open_arrived();
+        self.process_pending_open(ctx);
         self.app.logic(ctx);
+        if self.save_requested.replace(false) {
+            self.app.save();
+        }
         self.autosave(ctx);
         if let Some(recorder) = &self.usage
             && self.app.now - self.sent_at >= crate::usage::INTERVAL
@@ -300,7 +665,14 @@ impl eframe::App for Shell {
             self.sent_at = self.app.now;
             crate::usage::send(recorder);
         }
-        UNSAVED.with(|u| u.set(self.app.session.is_dirty() && !self.app.session.journal.is_empty()));
+        let unsaved = self.app.session.is_dirty() && !self.app.session.journal.is_empty();
+        UNSAVED.with(|u| u.set(unsaved));
+        if unsaved != self.unsaved_sent {
+            self.unsaved_sent = unsaved;
+            if let Some(host) = &self.host {
+                host.post_dirty(unsaved);
+            }
+        }
         if self.app.now - self.deploy.looked_at >= crate::deploy::INTERVAL || self.app.now < self.deploy.looked_at {
             self.deploy.looked_at = self.app.now;
             self.deploy.look();

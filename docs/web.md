@@ -71,6 +71,7 @@ model whose geometry is elsewhere opens without it and says so in a message in t
 - **A lost GPU is not recovered**: if the browser takes the graphics device away, reload the page
   (unsaved work is in the autosave).
 - **Download size**: about 26 MB of WebAssembly (10 MB compressed), loaded once per release.
+- **Hosted in linchange** (`?host=parent`): Open and Save use linchange's Craft host bridge for `.fc` models in Files. The host sends a short-lived read-only WebDAV capability scoped to the model's folder; referenced design and mesh files named by the model are fetched into the page's file system before it opens.
 
 ## Requirements
 
