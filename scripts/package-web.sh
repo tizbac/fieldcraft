@@ -13,7 +13,7 @@ VERSION="$(awk '
 [[ -n "$VERSION" ]] || { echo "error: could not read workspace version" >&2; exit 1; }
 
 if [[ "${1:-}" != "--skip-build" ]]; then
-  (cd apps/fieldcraft-web && CARGO_PROFILE_RELEASE_DEBUG=false trunk build --release)
+  (cd apps/fieldcraft-web && PATH="${PATH}:$HOME/.local/bin" CARGO_PROFILE_RELEASE_DEBUG=false trunk build --release)
 fi
 SITE="$ROOT/dist/web"
 [[ -f "$SITE/index.html" ]] || { echo "error: $SITE/index.html is missing; run trunk build --release" >&2; exit 1; }
@@ -28,7 +28,7 @@ WORK="$ROOT/target/web-package"
 rm -rf "$WORK"
 mkdir -p "$WORK/$NAME" "$DIST"
 cp -R "$SITE/." "$WORK/$NAME/"
-for f in NOTICE LICENSE-MIT LICENSE-APACHE; do
+for f in NOTICE LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt; do
   [[ -f "$ROOT/$f" ]] && cp "$ROOT/$f" "$WORK/$NAME/"
 done
 rm -f "$DIST/$NAME.zip" "$DIST/SHA256SUMS.txt"

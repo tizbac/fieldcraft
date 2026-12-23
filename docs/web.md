@@ -53,7 +53,10 @@ The browser has no file system the app can reach, so files live in the page
 
 A `.fc` model refers to its design and meshes by path. Paths in the model's own folder
 are stored relative to it, so picking or dropping the model with those files opens them again; a
-model whose geometry is elsewhere opens without it and says so in a message in the view.
+model whose geometry is elsewhere opens without it and says so in a message in the view. When
+hosted in linchange (`?host=parent`), Open and Save go through the Craft host bridge against the
+model in Files; linchange sends a short-lived read-only WebDAV capability scoped to the model's
+folder and the referenced design and mesh files are fetched into the page before the model opens.
 
 ## What doesn't
 
@@ -71,7 +74,6 @@ model whose geometry is elsewhere opens without it and says so in a message in t
 - **A lost GPU is not recovered**: if the browser takes the graphics device away, reload the page
   (unsaved work is in the autosave).
 - **Download size**: about 26 MB of WebAssembly (10 MB compressed), loaded once per release.
-- **Hosted in linchange** (`?host=parent`): Open and Save use linchange's Craft host bridge for `.fc` models in Files. The host sends a short-lived read-only WebDAV capability scoped to the model's folder; referenced design and mesh files named by the model are fetched into the page's file system before it opens.
 
 ## Requirements
 
